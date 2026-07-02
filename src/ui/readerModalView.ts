@@ -1,6 +1,7 @@
 import { App, Modal, Notice } from 'obsidian';
 import { RSVPEngine } from '../engine/rsvpEngine';
 import { HeadingInfo, ReaderState, SpeedReaderSettings, WordData } from '../types';
+import { fitWordFont, FIT_SAFETY, MIN_WORD_FONT_SIZE, WORD_LINE_HEIGHT } from '../services/fontFitter';
 
 function formatRemainingTime(milliseconds: number): string {
 	const totalSeconds = Math.ceil(milliseconds / 1000);
@@ -42,6 +43,14 @@ export class SpeedReaderModal extends Modal {
 	private contextEl!: HTMLElement;
 	private sectionSelect!: HTMLSelectElement;
 
+	private measureCtx: CanvasRenderingContext2D | null = null;
+	private availableWidth = 0;
+	private availableHeight = 0;
+	private fontFamily = '';
+	private resizeObserver: ResizeObserver | null = null;
+	private resizeScheduled = false;
+	private lastMeasuredWidth = -1;
+
 	constructor(
 		app: App,
 		text: string,
@@ -72,6 +81,8 @@ export class SpeedReaderModal extends Modal {
 		this.ownerDoc = this.containerEl.ownerDocument;
 		const { contentEl, modalEl } = this;
 		modalEl.addClass('speed-reader-modal');
+		modalEl.style.setProperty('--modal-width', `min(${this.settings.windowWidth}vw, calc(100vw - 4rem))`);
+		modalEl.style.setProperty('--modal-max-width', this.settings.windowMaxWidth > 0 ? `${this.settings.windowMaxWidth}px` : 'none');
 		contentEl.empty();
 		contentEl.addClass('speed-reader-content');
 		contentEl.setAttr('tabindex', '-1');
@@ -91,6 +102,16 @@ export class SpeedReaderModal extends Modal {
 
 		this.controlsEl = contentEl.createDiv({ cls: 'speed-reader-controls' });
 
+		this.refreshMetrics();
+		this.resizeObserver = new ResizeObserver(() => this.onContainerResize());
+		this.resizeObserver.observe(this.wordContainer);
+		void this.ownerDoc.fonts?.ready.then(() => {
+			if (this.contentEl.isConnected) {
+				this.refreshMetrics();
+				if (this.state) this.render();
+			}
+		});
+
 		this.registerKeyboardHandlers();
 		this.registerFocusHandlers();
 		this.engine.loadText(this.sourceText, this.startOffset);
@@ -98,6 +119,8 @@ export class SpeedReaderModal extends Modal {
 	}
 
 	onClose() {
+		this.resizeObserver?.disconnect();
+		this.resizeObserver = null;
 		this.ownerDoc.removeEventListener('visibilitychange', this.boundVisibilityHandler);
 		this.ownerDoc.defaultView?.removeEventListener('blur', this.boundBlurHandler);
 		this.engine.pause();
@@ -263,20 +286,111 @@ export class SpeedReaderModal extends Modal {
 		}
 
 		const wordWrapper = this.wordContainer.createDiv({ cls: 'speed-reader-word' });
+		this.applyWordFit(wordWrapper, state.chunk);
 		for (const word of state.chunk) {
 			this.renderWordUnit(wordWrapper, word);
 		}
 	}
 
+	private splitWord(word: WordData): { before: string; orp: string; after: string } {
+		return {
+			before: word.word.slice(0, word.orpIndex),
+			orp: word.word.charAt(word.orpIndex),
+			after: `${word.word.slice(word.orpIndex + 1)}${word.punctuation}`
+		};
+	}
+
 	private renderWordUnit(parent: HTMLElement, word: WordData) {
 		const unit = parent.createSpan({ cls: 'speed-reader-word-unit' });
-		const before = word.word.slice(0, word.orpIndex);
-		const orp = word.word.charAt(word.orpIndex);
-		const after = word.word.slice(word.orpIndex + 1);
+		const { before, orp, after } = this.splitWord(word);
 
 		unit.createSpan({ cls: 'speed-reader-left', text: before });
 		unit.createSpan({ cls: 'speed-reader-orp', text: orp });
-		unit.createSpan({ cls: 'speed-reader-right', text: `${after}${word.punctuation}` });
+		unit.createSpan({ cls: 'speed-reader-right', text: after });
+	}
+
+	private refreshMetrics() {
+		const cs = getComputedStyle(this.wordContainer);
+		const padL = parseFloat(cs.paddingLeft) || 0;
+		const padR = parseFloat(cs.paddingRight) || 0;
+		const padT = parseFloat(cs.paddingTop) || 0;
+		const padB = parseFloat(cs.paddingBottom) || 0;
+		this.availableWidth = this.wordContainer.clientWidth - padL - padR;
+		this.availableHeight = this.wordContainer.clientHeight - padT - padB;
+		this.fontFamily = cs.getPropertyValue('--font-text').trim() || 'sans-serif';
+		this.lastMeasuredWidth = this.wordContainer.clientWidth;
+	}
+
+	private onContainerResize() {
+		if (this.resizeScheduled) return;
+		this.resizeScheduled = true;
+		requestAnimationFrame(() => {
+			this.resizeScheduled = false;
+			if (this.wordContainer.clientWidth === this.lastMeasuredWidth) return;
+			this.refreshMetrics();
+			if (this.state) this.render();
+		});
+	}
+
+	private getMeasureCtx(): CanvasRenderingContext2D | null {
+		if (!this.measureCtx) {
+			this.measureCtx = this.ownerDoc.createElement('canvas').getContext('2d');
+		}
+		return this.measureCtx;
+	}
+
+	private measurePart(text: string, weight: number): number {
+		const ctx = this.getMeasureCtx();
+		if (!ctx) return 0;
+		ctx.font = `${weight} ${this.settings.fontSize}px ${this.fontFamily}`;
+		const styled = ctx as CanvasRenderingContext2D & { letterSpacing?: string };
+		styled.letterSpacing = `${0.02 * this.settings.fontSize}px`;
+		return ctx.measureText(text).width;
+	}
+
+	private applyWordFit(wordWrapper: HTMLElement, chunk: WordData[]) {
+		const shared = {
+			baseFontSize: this.settings.fontSize,
+			availableWidth: this.availableWidth,
+			availableHeight: this.availableHeight,
+			lineHeight: WORD_LINE_HEIGHT,
+			minFontSize: MIN_WORD_FONT_SIZE,
+			safety: FIT_SAFETY
+		};
+
+		if (chunk.length === 1) {
+			const word = chunk[0];
+			if (!word) return;
+			const { before, orp, after } = this.splitWord(word);
+			const fit = fitWordFont({
+				...shared,
+				leftWidth: this.measurePart(before, 500),
+				orpWidth: this.measurePart(orp, 700),
+				rightWidth: this.measurePart(after, 500),
+				gap: 0,
+				pinned: true
+			});
+			wordWrapper.style.fontSize = `${fit.fontSize}px`;
+			wordWrapper.toggleClass('is-pinned', !fit.wrap);
+			wordWrapper.toggleClass('is-wrapping', fit.wrap);
+			return;
+		}
+
+		let totalTextWidth = 0;
+		for (const word of chunk) {
+			const { before, orp, after } = this.splitWord(word);
+			totalTextWidth += this.measurePart(before, 500) + this.measurePart(orp, 700) + this.measurePart(after, 500);
+		}
+		const gapPx = 0.45 * 16 * (chunk.length - 1);
+		const fit = fitWordFont({
+			...shared,
+			leftWidth: totalTextWidth,
+			orpWidth: 0,
+			rightWidth: 0,
+			gap: gapPx,
+			pinned: false
+		});
+		wordWrapper.style.fontSize = `${fit.fontSize}px`;
 	}
 
 	private renderStats(state: ReaderState) {

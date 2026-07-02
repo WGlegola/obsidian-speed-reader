@@ -102,6 +102,34 @@ export class SpeedReaderSettingTab extends PluginSettingTab {
 			}
 		);
 
+		this.addSliderWithInput(
+			containerEl,
+			'Window width',
+			'Modal width as a percent of the window. Applies on next open.',
+			40,
+			100,
+			5,
+			this.plugin.settings.windowWidth,
+			async (value) => {
+				this.plugin.settings.windowWidth = value;
+				await this.plugin.saveSettings();
+			}
+		);
+
+		this.addSliderWithInput(
+			containerEl,
+			'Window max width',
+			'Maximum modal width in pixels (0 = no limit). Applies on next open.',
+			0,
+			3000,
+			20,
+			this.plugin.settings.windowMaxWidth,
+			async (value) => {
+				this.plugin.settings.windowMaxWidth = value;
+				await this.plugin.saveSettings();
+			}
+		);
+
 		new Setting(containerEl)
 			.setName('Show context')
 			.setDesc('Display surrounding words around the active chunk.')
