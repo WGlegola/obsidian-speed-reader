@@ -1,143 +1,98 @@
-# Configurable reading window width
+# Word display overhaul: configurable width, pinned ORP, auto-fit font
 
 **Date:** 2026-07-02
-**Status:** Approved
+**Status:** Approved (supersedes the original width-only spec)
 
 ## Problem
 
-The speed-reader modal width is hardcoded in `styles.css`:
+Two related defects in the RSVP word display, plus a feature request:
 
-```css
-.speed-reader-modal {
-	--modal-width: 95vw;
-	--modal-max-width: 780px;
-}
-```
+1. **Long words don't fit.** A word is rendered as `left`/`orp`/`right` spans with no
+   `word-break`, on a non-wrapping line, inside `overflow: hidden` ancestors — so a word
+   wider than the pane is **clipped** at both ends. The modal is also capped at
+   `min(95vw, 780px)`, so on windows wider than ~820px the reading column stops growing at
+   780px and wastes horizontal space.
+2. **The focus (ORP) letter drifts off the center marker line.** The layout only
+   *approximates* centering: `left`/`right` spans have `min-width: 1.5×font` (≈96px at
+   64px) and the whole word is centered. This keeps the ORP on the guide only while both
+   sides fit within ~96px; for longer words one side grows and the ORP slides off the line.
+3. **Request:** make the reading window width configurable.
 
-Effective width is `min(95vw, 780px)`. On wider Obsidian windows the modal
-stops growing at 780px, so long words at large font sizes wrap onto multiple
-lines and break the optimal-recognition-point alignment. Users have no way to
-widen the reading window.
+Verified root cause (two verification passes): both #1 and #2 stem from one under-built
+word-display component. On genuinely narrow windows (<~820px) more width barely helps
+(95vw already binds); the real levers there are font size and wrapping.
 
-## Goal
+## Design
 
-Let users control the reading window width from plugin settings, while still
-allowing a fixed, comfortable reading column for those who prefer it (the
-current behavior).
+A single overhaul with four parts:
 
-## Model
+### 1. Pin the ORP to the marker line
 
-Reuse Obsidian's native modal sizing, which is:
+For a single-word chunk, make `left`/`right` **equal flex columns** (`flex: 1 1 0`) with the
+`orp` as `flex: 0 0 auto` between them. Equal columns force the ORP glyph to the horizontal
+center — dead on the 50% guide — for any word length. The old `min-width: 1.5×font` hack is
+removed (`min-width: 0`).
 
-```
-effective width = min(--modal-width, --modal-max-width)
-```
+### 2. Per-word auto-fit font, capped at the user's Font size
 
-Expose both as settings:
+Each word renders at `min(userFontSize, fitForThatWord)`:
 
-- `windowWidth` — percentage of the Obsidian window (`--modal-width`, in `vw`).
-- `windowMaxWidth` — absolute cap in pixels (`--modal-max-width`). `0` means
-  no limit.
+- Words that fit at the user's Font size render at full size — so normal reading looks
+  **constant** (no jitter), especially once the window is widened.
+- A word too wide to fit shrinks **individually** (only that word), never a session-wide
+  shrink. Widths are measured with **canvas `measureText`** *before* painting, so there is
+  no flicker.
+- Shrinking stops at a **floor** (`MIN_WORD_FONT_SIZE = 20px`, just below the Font-size
+  setting's own minimum of 24 so a shrink band always exists). A word that would need to go
+  below the floor **wraps** to another line instead — never clipped.
+- A **height cap** (shrink-only) prevents a very large font from overflowing the container
+  vertically. It never triggers wrap.
 
-So `effective width = min(windowWidth% of window, windowMaxWidth px)`.
+Multi-word chunks (`chunkSize > 1`) keep the existing centered-group flow but gain one
+**uniform** auto-fit size for the whole chunk (straight-sum width constraint).
 
-This single mechanism covers every case:
+The fit math is a **pure, DOM-free function** `fitWordFont()` in
+`src/services/fontFitter.ts`, unit-tested with vitest (node env, no canvas). All canvas
+measurement stays in the modal and passes numbers to it.
 
-| Use case | windowWidth | windowMaxWidth |
-| --- | --- | --- |
-| Fixed column (today's behavior, **default**) | 95 | 780 |
-| Full / responsive width | 100 | 0 |
-| Wider but still capped column | 95 | 1200 |
+### 3. Configurable modal width
 
-Defaulting to `95` / `780` reproduces the current behavior exactly, so existing
-users see no change on upgrade.
+Two settings, applied inline on `modalEl` as Obsidian's own custom properties:
 
-## Changes
+- `windowWidth` — percent of window, default **95**, clamp **40–100**.
+- `windowMaxWidth` — px cap, default **780**, clamp **0–3000**, **0 = no limit**.
 
-### 1. Settings data — `src/types.ts`
+Effective width = `min(windowWidth% of window, windowMaxWidth px)` — Obsidian's native
+`min(--modal-width, --modal-max-width)`. The percentage is mapped safely as
+`min(<pct>vw, calc(100vw - 4rem))` so 100% never causes a horizontal scrollbar (Obsidian's
+`.modal-container` has 64px padding and `vw` includes the scrollbar). `--modal-max-width` is
+`<px>px`, or `none` when 0. Defaults 95/780 reproduce today's behavior exactly.
 
-Add to `SpeedReaderSettings`:
+### 4. Recompute triggers
 
-```ts
-windowWidth: number;     // percentage of window
-windowMaxWidth: number;  // px, 0 = no limit
-```
+Metrics (available width, font family) are read once in `onOpen` after the width vars are
+set, refreshed on `document.fonts.ready` (one cheap recompute once the theme font loads),
+and on a **ResizeObserver** (rAF-debounced, width-change-gated — catches pane/leaf resizes,
+not just window). Recompute only changes sizes for words that don't fit; fitting words are
+unaffected, so it stays constant for normal reading.
 
-Add to `DEFAULT_SETTINGS`:
+## Key constants (exported from `fontFitter.ts`)
 
-```ts
-windowWidth: 95,
-windowMaxWidth: 780,
-```
-
-### 2. Validation — `src/services/settingsValidator.ts`
-
-Add to the returned object:
-
-```ts
-windowWidth: clamp(Math.round(toNumber(settings.windowWidth, DEFAULT_SETTINGS.windowWidth)), 40, 100),
-windowMaxWidth: clamp(Math.round(toNumber(settings.windowMaxWidth, DEFAULT_SETTINGS.windowMaxWidth)), 0, 3000),
-```
-
-The `0` lower bound preserves the "no limit" sentinel. Old stored configs that
-lack these keys receive defaults via the existing
-`{ ...DEFAULT_SETTINGS, ...raw }` merge.
-
-### 3. Settings UI — `src/settings.ts`
-
-Under the existing **Display** heading, add two sliders via the existing
-`addSliderWithInput` helper:
-
-- **Reading window width** — "Width of the reading window as a percentage of
-  the Obsidian window." min `40`, max `100`, step `5`.
-- **Maximum width** — "Maximum width in pixels. Set to 0 for no limit." min `0`,
-  max `3000`, step `10`.
-
-Each `onChange` sets the corresponding setting and calls
-`this.plugin.saveSettings()`, matching the other sliders.
-
-### 4. Apply to modal — `src/ui/readerModalView.ts`
-
-In `onOpen()`, alongside where `--speed-reader-font-size` is set, set the width
-variables on `modalEl` (which carries the `.speed-reader-modal` class):
-
-```ts
-modalEl.style.setProperty('--modal-width', `${this.settings.windowWidth}vw`);
-modalEl.style.setProperty(
-	'--modal-max-width',
-	this.settings.windowMaxWidth > 0 ? `${this.settings.windowMaxWidth}px` : 'none'
-);
-```
-
-`max-width: none` removes the cap so the percentage fully governs. Inline
-styles always win over the CSS fallback.
-
-Applies on next modal open, consistent with how font size and ORP color are
-handled today (no live resize of an already-open modal).
-
-### 5. CSS — `styles.css`
-
-No change. The existing `--modal-width: 95vw; --modal-max-width: 780px;`
-remains as a fallback and already matches the new defaults.
-
-### 6. README
-
-Add a one-line mention of the new **Display** settings (reading window width
-and maximum width).
-
-## Verification
-
-- `npm run build` succeeds (typecheck + bundle).
-- `npm run lint` passes.
-- Manual: with width `100%` / max `0`, confirm no horizontal scrollbar appears
-  on a wide window; if Obsidian's modal margins cause slight overflow, trim the
-  `vw` mapping slightly.
-- Manual: default install (95% / 780px) looks identical to the previous
-  release.
+- `MIN_WORD_FONT_SIZE = 20`
+- `FIT_SAFETY = 0.98` (absorbs `clientWidth` integer-rounding + measure/paint drift; round down)
+- `WORD_LINE_HEIGHT = 1.2`
 
 ## Out of scope
 
-- Live resizing of an already-open modal.
-- Automated tests (the project has no validation test suite today; not adding
-  one for this change).
-- Height / font-size interactions beyond the width fix.
+- Grapheme/RTL/emoji-correct ORP slicing (`orpIndex` is a UTF-16 index today; changing
+  slicing without changing ORP calculation would desync — deferred as a separate fix).
+- Fixing the pre-existing dead accent-border selector `.speed-reader-modal .modal`.
+- Live re-apply of width settings to an already-open modal (applies on next open).
+
+## Verification
+
+- `npm run build` (tsc + esbuild) passes; `npm run lint` passes.
+- `npm test` (new `vitest run` script): existing suites + new `fontFitter` (14 cases) and
+  `settingsValidator` tests green.
+- Manual in Obsidian: long/asymmetric words keep the ORP on the guide; over-long words wrap
+  (never clip); width honors settings with no horizontal scrollbar at 100%.
