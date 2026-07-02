@@ -45,8 +45,10 @@ Each word renders at `min(userFontSize, fitForThatWord)`:
 - Shrinking stops at a **floor** (`MIN_WORD_FONT_SIZE = 20px`, just below the Font-size
   setting's own minimum of 24 so a shrink band always exists). A word that would need to go
   below the floor **wraps** to another line instead — never clipped.
-- A **height cap** (shrink-only) prevents a very large font from overflowing the container
-  vertically. It never triggers wrap.
+- **Width is the only fit axis.** The modal is content-sized (it grows vertically to fit),
+  so height is not constrained. (`fitWordFont` supports an optional shrink-only height cap —
+  used by tests — but the modal passes `availableHeight: 0` to disable it, since capping
+  against the content-sized container would circularly limit large fonts.)
 
 Multi-word chunks (`chunkSize > 1`) keep the existing centered-group flow but gain one
 **uniform** auto-fit size for the whole chunk (straight-sum width constraint).

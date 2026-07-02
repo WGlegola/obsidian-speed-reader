@@ -1,7 +1,7 @@
 import { App, Modal, Notice } from 'obsidian';
 import { RSVPEngine } from '../engine/rsvpEngine';
 import { HeadingInfo, ReaderState, SpeedReaderSettings, WordData } from '../types';
-import { fitWordFont, FIT_SAFETY, MIN_WORD_FONT_SIZE, WORD_LINE_HEIGHT } from '../services/fontFitter';
+import { fitWordFont, FIT_SAFETY, MIN_WORD_FONT_SIZE } from '../services/fontFitter';
 
 function formatRemainingTime(milliseconds: number): string {
 	const totalSeconds = Math.ceil(milliseconds / 1000);
@@ -45,7 +45,7 @@ export class SpeedReaderModal extends Modal {
 
 	private measureCtx: CanvasRenderingContext2D | null = null;
 	private availableWidth = 0;
-	private availableHeight = 0;
+	private remPx = 16;
 	private fontFamily = '';
 	private resizeObserver: ResizeObserver | null = null;
 	private resizeScheduled = false;
@@ -313,11 +313,9 @@ export class SpeedReaderModal extends Modal {
 		const cs = getComputedStyle(this.wordContainer);
 		const padL = parseFloat(cs.paddingLeft) || 0;
 		const padR = parseFloat(cs.paddingRight) || 0;
-		const padT = parseFloat(cs.paddingTop) || 0;
-		const padB = parseFloat(cs.paddingBottom) || 0;
 		this.availableWidth = this.wordContainer.clientWidth - padL - padR;
-		this.availableHeight = this.wordContainer.clientHeight - padT - padB;
 		this.fontFamily = cs.getPropertyValue('--font-text').trim() || 'sans-serif';
+		this.remPx = parseFloat(getComputedStyle(this.ownerDoc.documentElement).fontSize) || 16;
 		this.lastMeasuredWidth = this.wordContainer.clientWidth;
 	}
 
@@ -326,6 +324,7 @@ export class SpeedReaderModal extends Modal {
 		this.resizeScheduled = true;
 		requestAnimationFrame(() => {
 			this.resizeScheduled = false;
+			if (!this.resizeObserver || !this.wordContainer.isConnected) return;
 			if (this.wordContainer.clientWidth === this.lastMeasuredWidth) return;
 			this.refreshMetrics();
 			if (this.state) this.render();
@@ -352,8 +351,10 @@ export class SpeedReaderModal extends Modal {
 		const shared = {
 			baseFontSize: this.settings.fontSize,
 			availableWidth: this.availableWidth,
-			availableHeight: this.availableHeight,
-			lineHeight: WORD_LINE_HEIGHT,
+			// Height is not constrained: the modal is content-sized and grows to
+			// fit, so width is the only fit axis.
+			availableHeight: 0,
+			lineHeight: 0,
 			minFontSize: MIN_WORD_FONT_SIZE,
 			safety: FIT_SAFETY
 		};
@@ -381,7 +382,7 @@ export class SpeedReaderModal extends Modal {
 			const { before, orp, after } = this.splitWord(word);
 			totalTextWidth += this.measurePart(before, 500) + this.measurePart(orp, 700) + this.measurePart(after, 500);
 		}
-		const gapPx = 0.45 * 16 * (chunk.length - 1);
+		const gapPx = 0.45 * this.remPx * (chunk.length - 1);
 		const fit = fitWordFont({
 			...shared,
 			leftWidth: totalTextWidth,
